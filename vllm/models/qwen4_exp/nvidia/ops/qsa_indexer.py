@@ -642,13 +642,13 @@ def qsa_select_paged_decode(
     compress_ratio: int,
     decode_query_len: int,
     block_indices: torch.Tensor,
-    query_start_loc: torch.Tensor | None = None,
     topk_backend: str = "auto",
+    query_start_loc: torch.Tensor | None = None,
 ) -> None:
     """Score and select compressed blocks for a request-major decode batch.
 
-    When PDL is active, `visible_blocks` is read before `gdc_wait()`, so the
-    preceding kernel must not modify `visible_blocks`.
+    When PDL is active, `visible_blocks` and `query_start_loc` are read before
+    `gdc_wait()`, so the preceding kernel must not modify them.
 
     Args:
         q: Query tensor shaped `[num_decode_tokens, heads, head_dim]`.
@@ -661,10 +661,10 @@ def qsa_select_paged_decode(
         decode_query_len: Number of query tokens per request, or their upper
             bound when `query_start_loc` is given.
         block_indices: Compressed-index output buffer.
+        topk_backend: One of QSA_TOPK_BACKENDS.
         query_start_loc: Device row offsets of the requests, shaped
             `[num_requests + 1]`. Given when request lengths vary and are
             known only on device (adaptive verification).
-        topk_backend: One of QSA_TOPK_BACKENDS.
 
     """
     assert token_topk % compress_ratio == 0
