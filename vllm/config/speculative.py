@@ -213,8 +213,8 @@ def _normalize_qwen_sparse_eagle3_draft(
     layer_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
     if not layer_ids:
         # Automodel records the training ids as ``aux_layer_ids``, where id i
-        # is the output of decoder layer i. vLLM captures that state as id
-        # i + 1 (the state after i layers).
+        # is the output of decoder layer i. vLLM's hc_mean tap captures that
+        # state as id i + 1 (id 0 is the embedding).
         trained_ids = getattr(hf_config, "aux_layer_ids", None)
         if not trained_ids:
             raise ValueError(
