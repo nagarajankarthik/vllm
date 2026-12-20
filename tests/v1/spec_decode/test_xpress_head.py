@@ -153,7 +153,8 @@ def test_jacobi_is_deterministic(topc: int):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_final_logits_are_the_last_pass():
     dtype = torch.bfloat16
-    head = _head(device="cuda", dtype=dtype)
+    # The CUDA latent pass tiles the MLP by 64 columns without masking.
+    head = _head(device="cuda", dtype=dtype, mlp_hidden=64)
     assert head.topc >= V
     head.fold_from_raw_(torch.randn(R, B, B, dtype=dtype, device="cuda") * 0.3)
     head.process_weights_after_loading()
@@ -280,10 +281,11 @@ def _head(
     seed: int = 0,
     device: str | torch.device = "cpu",
     dtype: torch.dtype = torch.float64,
+    mlp_hidden: int = 2 * R,
 ) -> XPressRefinerHead:
     torch.manual_seed(seed)
     head = XPressRefinerHead(
-        vocab_size=V, hidden_size=H, block_size=B, rank=R, mlp_hidden=2 * R
+        vocab_size=V, hidden_size=H, block_size=B, rank=R, mlp_hidden=mlp_hidden
     ).to(device=device, dtype=dtype)
     with torch.no_grad():
         for w in (

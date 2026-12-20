@@ -113,9 +113,16 @@ def _make_config(rank: int, *, hc_sp: bool = False, moe_sp: bool = False) -> Vll
 
 def _make_decoder(config: VllmConfig, rank: int) -> Qwen4ExpDecoderLayer:
     """Use the production constructor and identical initial weights for both modes."""
+    # NVIDIA builds its adaptive-verification GDN subclass, which binds the base
+    # class at import, so stub the name the decoder actually constructs.
+    gdn_name = (
+        "Qwen4ExpGatedDeltaNetAttention"
+        if hasattr(qwen4_model, "Qwen4ExpGatedDeltaNetAttention")
+        else "QwenGatedDeltaNetAttention"
+    )
     with (
         set_current_vllm_config(config),
-        patch.object(qwen4_model, "QwenGatedDeltaNetAttention", _TPAttentionProjection),
+        patch.object(qwen4_model, gdn_name, _TPAttentionProjection),
     ):
         layer = Qwen4ExpDecoderLayer(
             config, config.model_config.hf_text_config.layer_types[0], "model.layers.0"
