@@ -143,6 +143,46 @@ def test_moe_sp_rejects_pipeline_parallel() -> None:
         Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config)
 
 
+@pytest.mark.parametrize(
+    ("cache_dtype", "sm100", "rejected"),
+    [("nvfp4", True, True), ("fp8", True, False), ("nvfp4", False, False)],
+)
+def test_adaptive_verification_rejects_sm100_nvfp4_qsa(
+    cache_dtype: str, sm100: bool, rejected: bool
+) -> None:
+    """SM100 plans NVFP4 QSA attention from the host query offsets, which
+    adaptive verification trims only on device."""
+    text_config = _text_config(
+        ple_layer_ids=[],
+        layer_types=["linear_attention", "indexed_attention"],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=8,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text_config),
+        cache_config=CacheConfig(cache_dtype=cache_dtype),
+        parallel_config=ParallelConfig(),
+        speculative_config=SimpleNamespace(
+            method="mtp", enable_adaptive_verification=True
+        ),
+    )
+    with (
+        patch("vllm.platforms.current_platform.is_cuda", return_value=True),
+        patch("vllm.platforms.current_platform.is_cuda_alike", return_value=True),
+        patch(
+            "vllm.platforms.current_platform.is_device_capability_family",
+            return_value=sm100,
+        ),
+        pytest.raises(NotImplementedError, match="adaptive verification")
+        if rejected
+        else nullcontext(),
+    ):
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config)
+
+
 @spawn_new_process_for_each_test
 @pytest.mark.parametrize("backend", ["amd", "nvidia"])
 @pytest.mark.parametrize("use_sp", [False, True])

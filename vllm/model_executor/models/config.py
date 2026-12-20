@@ -1738,6 +1738,7 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.platforms import current_platform
+        from vllm.v1.kv_cache_interface import get_kv_quant_mode
 
         Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
         text_config = vllm_config.model_config.hf_text_config
@@ -1776,6 +1777,19 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                 raise NotImplementedError(
                     "Qwen4Exp supports only the following speculative decoding "
                     f"methods on this platform: {sorted(supported_methods)}"
+                )
+            if (
+                spec_config.enable_adaptive_verification
+                and getattr(text_config, "indexer_n_heads", None) is not None
+                and get_kv_quant_mode(vllm_config.cache_config.cache_dtype).is_nvfp4
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability_family(100)
+            ):
+                # SM100 plans NVFP4 QSA attention (PrimTS) from the host query
+                # offsets, which adaptive verification trims only on device.
+                raise NotImplementedError(
+                    "Qwen4Exp does not support adaptive verification with an "
+                    "NVFP4 KV cache on SM100"
                 )
         if current_platform.is_cpu():
             from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config

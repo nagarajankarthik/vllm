@@ -375,7 +375,9 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
     ) -> int | None:
         # The decode rows map to requests through the device token_to_req,
         # never through a host plan, so any decode length up to the reorder
-        # bound replays. FlashInfer runs only on prefill rows.
+        # bound replays. FlashInfer runs only on prefill rows. The SM100 NVFP4
+        # PrimTS plan does use host offsets; Qwen4Exp's config verification
+        # rejects adaptive verification there.
         return max_decode_query_len(vllm_config)
 
 
