@@ -176,15 +176,16 @@ def test_final_logits_are_the_last_pass():
     # Slot b reads the token in slot b - 1; slot 0 reads the anchor's predecessor.
     prev_draft, _ = head.jacobi_refine_greedy(base, h, anchor, tok_am1, passes - 1)
     prev_ids = torch.cat([tok_am1[:, None], anchor[:, None], prev_draft[:, :-1]], 1)
-    expected = base[:, 1:] + head.refine_bias(prev_ids, head.hidden_cache(h))[:, 1:]
-    expected = expected.reshape(n * (B - 1), V).float()
+    ref = copy.deepcopy(head).float()
+    bias = ref.refine_bias(prev_ids, ref.hidden_cache(h.float()))
+    expected = (base[:, 1:].float() + bias[:, 1:]).reshape(n * (B - 1), V)
 
-    torch.testing.assert_close(
-        final.float().sort(dim=-1).values,
-        expected.sort(dim=-1).values,
-        atol=5e-2,
-        rtol=2e-2,
-    )
+    # The latent pass rounds its intermediates to bf16, so the error scales with
+    # the largest logit rather than with each element.
+    expected = expected.sort(dim=-1).values
+    err = (final.float().sort(dim=-1).values - expected).abs().max()
+    rel = (err / expected.abs().max()).item()
+    assert rel <= 2e-2, f"final logits off by {rel:.2%} of the largest logit"
 
 
 # Every launch config of the latent pass must compute the same latent, at the
