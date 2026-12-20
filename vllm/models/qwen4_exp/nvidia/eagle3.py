@@ -40,8 +40,13 @@ from vllm.model_executor.models.utils import (
 from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
 
+from .hyperconnection import GatedSharedMoEOutput
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
-from .model import _QWEN4_EXP_IGNORED_MISSING_SUFFIXES, Qwen4ExpSparseMoeBlock
+from .model import (
+    _QWEN4_EXP_IGNORED_MISSING_SUFFIXES,
+    Qwen4ExpSparseMoeBlock,
+    get_qsa_topk_buffer_width,
+)
 from .mtp import _make_draft_vllm_config
 from .qsa import Qwen4ExpQSAAttention
 
@@ -80,13 +85,26 @@ def _validate(config, vllm_config: VllmConfig) -> None:
             )
     if get_draft_quant_config(vllm_config) is not None:
         raise NotImplementedError("Qwen4Exp EAGLE-3 supports BF16 drafts only")
+    # load_eagle_model rebinds the draft's top-k buffer to the target's.
+    target_config = vllm_config.model_config.hf_text_config
+    has_target_qsa = getattr(target_config, "indexer_n_heads", None) is not None
+    target_topk = get_qsa_topk_buffer_width(target_config) if has_target_qsa else None
+    draft_topk = get_qsa_topk_buffer_width(config)
+    if target_topk is not None and draft_topk != target_topk:
+        raise ValueError(
+            "The Qwen4Exp EAGLE-3 draft must select as many QSA blocks per query "
+            f"as its target (indexer_budget // indexer_compress_ratio): draft "
+            f"{draft_topk}, target {target_topk}"
+        )
 
     num_target_layers = vllm_config.model_config.get_total_num_hidden_layers()
     layer_ids = list(config.eagle_aux_hidden_state_layer_ids)
-    if not all(1 <= layer_id <= num_target_layers for layer_id in layer_ids):
+    # The target taps hc_mean for EAGLE-3: id 0 is the embedding and id i the
+    # state after layer i - 1.
+    if not all(0 <= layer_id <= num_target_layers for layer_id in layer_ids):
         raise ValueError(
             "eagle_aux_hidden_state_layer_ids must lie in "
-            f"[1, {num_target_layers}]; got {layer_ids}"
+            f"[0, {num_target_layers}]; got {layer_ids}"
         )
 
 
@@ -96,6 +114,7 @@ class Qwen4ExpEagle3DecoderLayer(nn.Module):
         *,
         vllm_config: VllmConfig,
         config,
+        topk_indices_buffer: torch.Tensor,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -109,6 +128,7 @@ class Qwen4ExpEagle3DecoderLayer(nn.Module):
             vllm_config=vllm_config,
             config=config,
             layer_id=extract_layer_index(prefix),
+            topk_indices_buffer=topk_indices_buffer,
             quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.self_attn",
             input_size=2 * hidden_size,
@@ -135,8 +155,14 @@ class Qwen4ExpEagle3DecoderLayer(nn.Module):
         )
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = self.mlp(hidden_states)
-        return hidden_states, residual
+        mlp_out = self.mlp(hidden_states)
+        if isinstance(mlp_out, GatedSharedMoEOutput):
+            # TP1 defers the shared expert's add to the HC combine, which this
+            # drafter does not have.
+            mlp_out = mlp_out.routed + torch.sigmoid(mlp_out.shared_gate) * (
+                mlp_out.shared
+            )
+        return mlp_out, residual
 
 
 class Qwen4ExpEagle3Model(nn.Module):
@@ -178,6 +204,12 @@ class Qwen4ExpEagle3Model(nn.Module):
             return_bias=False,
         )
 
+        # Replaced by the target's buffer in load_eagle_model.
+        self.topk_indices_buffer = torch.empty(
+            draft_vllm_config.scheduler_config.max_num_batched_tokens,
+            get_qsa_topk_buffer_width(config),
+            dtype=torch.int32,
+        )
         with set_current_vllm_config(draft_vllm_config, prefix=prefix):
             # Module index 0 matches the checkpoint; the runtime prefix uses
             # the first index after the target layers, as other drafters do.
@@ -186,6 +218,7 @@ class Qwen4ExpEagle3Model(nn.Module):
                     Qwen4ExpEagle3DecoderLayer(
                         vllm_config=draft_vllm_config,
                         config=config,
+                        topk_indices_buffer=self.topk_indices_buffer,
                         prefix=f"{prefix}.layers.{start_layer_id}",
                     )
                 ]
@@ -244,7 +277,9 @@ class Qwen4ExpEagle3ForCausalLM(
         self.config = config
 
         num_target_layers = vllm_config.model_config.get_total_num_hidden_layers()
-        draft_vllm_config = _make_draft_vllm_config(vllm_config, num_target_layers)
+        draft_vllm_config = _make_draft_vllm_config(
+            vllm_config, num_target_layers, num_mtp_layers=1
+        )
         self.model = Qwen4ExpEagle3Model(
             draft_vllm_config=draft_vllm_config,
             config=config,
