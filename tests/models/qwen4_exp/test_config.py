@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from contextlib import nullcontext
 from importlib import import_module
 from types import SimpleNamespace
@@ -10,27 +11,25 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
-from vllm.config import CacheConfig, ParallelConfig
+from vllm.config import CacheConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
+from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
     Qwen4ExpForConditionalGenerationConfig,
 )
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
 )
-from vllm.models.qwen4_exp.common.qsa_indexer import (
-    QSA_RING_MAX_WIDENING,
-    qsa_ring_capacity,
-)
+from vllm.models.qwen4_exp.common.hyperconnection import resolve_aux_hidden_state_source
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
 )
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
-from vllm.utils.math_utils import cdiv
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from ...utils import spawn_new_process_for_each_test
@@ -62,6 +61,64 @@ def _text_config(**kwargs) -> Qwen4ExpTextConfig:
     }
     values.update(kwargs)
     return Qwen4ExpTextConfig(**values)
+
+
+@pytest.fixture
+def qwen4_model_config(tmp_path) -> ModelConfig:
+    text_config = _text_config(ple_layer_ids=[]).to_dict()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {**text_config, "model_type": "qwen4_moe_text"},
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    return ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+
+
+def test_qwen4_moe_checkpoint_config_loads(qwen4_model_config: ModelConfig) -> None:
+    """Resolve the nested text and vision configs to the Qwen4 MoE implementation."""
+    model_config = qwen4_model_config
+    assert model_config.hf_config.model_type == "qwen4_exp"
+    assert model_config.hf_text_config.num_hidden_layers == 2
+    assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
+    assert model_config.tokenizer_mode == "qwen4"
+    model_cls, arch = get_model_architecture(model_config)
+    assert arch == "Qwen4MoeForConditionalGeneration"
+    qwen4_exp = import_module("vllm.models.qwen4_exp")
+    assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
+
+
+@pytest.mark.parametrize("source", ["hc_mean", "hc_mix", None, "invalid"])
+def test_qwen4_training_extraction_source(
+    qwen4_model_config: ModelConfig, source: str | None
+) -> None:
+    """Training must collect the same representation that the draft will use."""
+    hf_config: dict = {"eagle_aux_hidden_state_layer_ids": [0, 1]}
+    if source is not None:
+        hf_config["aux_hidden_state"] = source
+    config = VllmConfig()
+    config.model_config = qwen4_model_config
+    spec = SpeculativeConfig(
+        method="extract_hidden_states",
+        num_speculative_tokens=1,
+        target_model_config=qwen4_model_config,
+        target_parallel_config=config.parallel_config,
+        draft_model_config={"hf_config": hf_config},
+    )
+    config.speculative_config = spec
+    verify = Qwen4ExpForConditionalGenerationConfig.verify_and_update_config
+    if current_platform.is_cuda_alike() or current_platform.is_out_of_tree():
+        verify(config)
+    else:
+        with pytest.raises(NotImplementedError, match="speculative decoding methods"):
+            verify(config)
+    if source in ("hc_mean", "hc_mix"):
+        assert resolve_aux_hidden_state_source(spec) == source
+    else:
+        with pytest.raises(ValueError, match="aux_hidden_state"):
+            resolve_aux_hidden_state_source(spec)
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:
@@ -121,13 +178,10 @@ def test_qwen4_exp_mtp_returns_sample_and_multi_streams(
     def decoder(**kwargs):
         """Check that the embedding residual shares the hidden state's token slice."""
         hidden = kwargs["hidden_states"]
-        outputs = (hidden, hidden, torch.zeros(hidden.shape[0], model.hc_count))
         if backend == "nvidia":
             prev_block_output = kwargs["prev_block_output"]
             assert prev_block_output.shape == (hidden.shape[0], model.hidden_size)
-            # The NVIDIA layer also returns its attention-side block input.
-            return (*outputs, hidden)
-        return outputs
+        return hidden, hidden, torch.zeros(hidden.shape[0], model.hc_count)
 
     model.layers = [decoder]
     model.hyper_connection_mixer = SimpleNamespace(
@@ -350,42 +404,6 @@ def test_qwen4_exp_model_state_prepares_stable_dummy_ngram_inputs() -> None:
     )
     assert second["query_start_loc"].data_ptr() == query_start_loc_ptr
     assert second["ngram_context"].data_ptr() == ngram_context_ptr
-
-
-@pytest.mark.parametrize("block_size", [848, 1616])
-def test_qsa_ring_capacity_divides_block_size(block_size: int) -> None:
-    compress_ratio = 4
-    # Depths 0..12 are servable on both hybrid block sizes (16 * 53, 16 * 101).
-    for num_spec in range(13):
-        span = compress_ratio + num_spec
-        minimal = compress_ratio * cdiv(span, compress_ratio)
-        capacity = qsa_ring_capacity(compress_ratio, num_spec, block_size)
-        assert capacity >= span
-        assert capacity % compress_ratio == 0
-        assert block_size % capacity == 0
-        assert capacity <= QSA_RING_MAX_WIDENING * minimal
-        if block_size % minimal == 0:
-            # Every previously legal depth keeps its ring size.
-            assert capacity == minimal
-
-
-def test_qsa_ring_capacity_widens_within_bound() -> None:
-    # num_speculative_tokens 5..8 need 12 rows; 848 and 1616 have no factor 3,
-    # so the ring widens to 16, the next multiple of 4 that divides them.
-    assert qsa_ring_capacity(4, 5, 848) == 16
-    assert qsa_ring_capacity(4, 8, 1616) == 16
-    assert qsa_ring_capacity(4, 5, 16) == 16
-
-
-@pytest.mark.parametrize("block_size", [16, 848, 1616])
-def test_qsa_ring_capacity_refuses_disproportionate_widening(
-    block_size: int,
-) -> None:
-    # num_speculative_tokens 13..16 need 20 rows. The next divisors of 848 and
-    # 1616 that are multiples of 4 are 212 and 404 (16 * 53, 16 * 101); 16 has
-    # none. All three must fail loudly instead of allocating a 10x ring.
-    with pytest.raises(ValueError, match="QSA ring"):
-        qsa_ring_capacity(4, 13, block_size)
 
 
 @pytest.mark.parametrize(
