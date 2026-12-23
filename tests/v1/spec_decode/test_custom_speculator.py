@@ -184,6 +184,8 @@ def test_init_speculator():
     assert speculator.draft_logits is None
     assert not speculator.supports_mm_inputs
     speculator.prepare_watermarking(sampler=None, idx_mapping=torch.empty(0))
+    assert speculator.custom_sampler(sampler=None) is None
+    speculator.prepare_verify_inputs(None, {}, dummy_run=False)
 
 
 @pytest.mark.parametrize(

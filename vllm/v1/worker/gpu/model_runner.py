@@ -544,7 +544,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     type(self.model).__name__,
                 )
 
-        # Initialize samplers. Model states may override via custom_sampler().
+        # Initialize samplers. Model state or speculator may override (custom_sampler).
         config_processors = self.model_config.logits_processors or ()
         custom_logits_processors = build_custom_logits_processors(
             self.vllm_config, self.req_states, self.is_pooling_model, config_processors
@@ -591,6 +591,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     **sampler_kwargs,
                 )
             custom = self.model_state.custom_sampler(self.sampler)
+            if not custom and self.speculator is not None:
+                custom = self.speculator.custom_sampler(self.sampler)
 
             if custom:
                 assert draft_logits is None or draft_logits.row_mapping is None, (
@@ -2279,6 +2281,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             )
             del intermediate_tensors
+        if self.speculator is not None and attn_metadata is not None:
+            self.speculator.prepare_verify_inputs(
+                input_batch, model_inputs, dummy_run=dummy_run
+            )
 
         # Update the EPLB meta.
         ubatch_slices = ubatch_state.slices if ubatch_state is not None else None

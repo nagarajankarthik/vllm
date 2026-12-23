@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 logger = init_logger(__name__)
 
@@ -132,6 +133,23 @@ class BaseSpeculator(ABC):
         self, sampler: "GPUWatermarkSampler", idx_mapping: torch.Tensor
     ) -> None:
         """Prepare draft-side watermarking before `propose`. No-op by default."""
+        return
+
+    def custom_sampler(
+        self, sampler: "Sampler"
+    ) -> "tuple[Sampler, RejectionSampler | None] | None":
+        """Replace the samplers, like `ModelState.custom_sampler`, which takes
+        precedence. Called once after model loading. Return `None` to keep the
+        defaults."""
+        return None
+
+    def prepare_verify_inputs(
+        self, input_batch: InputBatch, model_inputs: dict[str, Any], *, dummy_run: bool
+    ) -> None:
+        """Called before each target forward that builds attention metadata,
+        dummy runs included (not CUDA graph capture or microbatched forwards).
+        A speculator that rewrites the positions in place must supply a
+        rejection sampler that restores them before sampling."""
         return
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
