@@ -82,6 +82,12 @@ class SharedExperts(torch.nn.Module):
                 self._input_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
                 self._output_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
 
+    def disable_aux_stream(self) -> None:
+        """Run this layer's shared expert inline, without an aux-stream
+        fork/join (e.g. inside a CUDA graph conditional node, which cannot join
+        a stream captured outside it). Call before capturing graphs."""
+        self._stream = None
+
     # TODO(bnell): Hack for elastic_ep. Get rid of this
     def _set_moe_config(self, new_moe_config: FusedMoEConfig):
         self.moe_config = new_moe_config
