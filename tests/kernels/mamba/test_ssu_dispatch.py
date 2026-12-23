@@ -867,6 +867,80 @@ def test_replayssm_mixer_selects_mtp_layout(
     assert kernel.call_args.kwargs["max_seqlen"] == expected_max_seqlen
 
 
+def test_mamba2_decode_rows_go_to_verify_extension(monkeypatch):
+    """With a verify extension the decode rows reach it, as views cut to the
+    decode rows, in place of the in-tree conv and SSM update."""
+    import vllm.model_executor.layers.mamba.mamba_mixer2 as mod
+
+    mixer = mod.MambaMixer2.__new__(mod.MambaMixer2)
+    torch.nn.Module.__init__(mixer)
+    mixer.prefix = "mixer"
+    mixer.in_proj_groups = [mod.MAMBA2_IN_PROJ_SLICES]
+    mixer.tped_intermediate_size = 0
+    mixer.tped_conv_size = 6
+    mixer.tped_dt_size = 2
+    mixer.num_heads = 2
+    mixer.head_dim = 4
+    mixer.n_groups = mixer.tp_size = 1
+    mixer.ssm_state_size = 8
+    mixer.num_spec = 3
+    mixer.use_replayssm = False
+    mixer.ssm_state_quantized = False
+    mixer.cache_config = SimpleNamespace()
+    mixer.conv_weights = torch.empty(6, 4)
+    mixer.conv1d = SimpleNamespace(bias=None)
+    mixer.activation = "silu"
+    mixer.A = torch.empty(2)
+    mixer.dt_bias = torch.empty(2)
+    mixer.D = torch.empty(2)
+    mixer.kv_cache = (torch.empty(3, 6, 6), torch.empty(3, 2, 4, 8))
+    rows = []
+    mixer.verify_extension = SimpleNamespace(forward_mamba2_spec_rows=rows.append)
+
+    state_indices = torch.tensor([[1, 2, 0, 0], [3, 4, 0, 0]], dtype=torch.int32)
+    num_accepted = torch.tensor([2, 1], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32)
+    metadata = Mamba2AttentionMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=2,
+        num_decode_tokens=8,
+        num_reqs=2,
+        has_initial_states_p=None,
+        query_start_loc_p=None,
+        state_indices_tensor_p=None,
+        state_indices_tensor_d=state_indices,
+        query_start_loc_d=query_start_loc,
+        num_accepted_tokens=num_accepted,
+        seq_lens=torch.tensor([104, 102], dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={mixer.prefix: metadata}),
+    )
+    monkeypatch.setattr(mod, "causal_conv1d_update", Mock(side_effect=AssertionError))
+
+    # Two padding rows behind the 8 decode rows.
+    projected = torch.randn(10, 8)
+    output = torch.empty(10, 8)
+    mixer.conv_ssm_forward(projected, output)
+
+    (got,) = rows
+    assert got.layer_name == "mixer"
+    assert got.hidden_states_B_C.data_ptr() == projected.data_ptr()
+    assert got.hidden_states_B_C.shape == (8, 6)
+    assert got.dt.shape == (8, 2)
+    torch.testing.assert_close(got.dt, projected[:8, 6:])
+    assert got.out.data_ptr() == output.data_ptr()
+    assert got.out.shape == (8, 8)
+    assert got.state_indices is state_indices
+    assert got.num_accepted_tokens is num_accepted
+    assert got.query_start_loc is query_start_loc
+    assert (got.num_heads, got.head_dim, got.n_groups) == (2, 4, 1)
+    assert got.ssm_state is mixer.kv_cache[1]
+
+
 def test_replayssm_ring_shape_extends_groups_for_head_shards():
     """B_cache retains one replicated group on each head shard."""
     base_shapes = ((2, 64), (2, 64, 128))
