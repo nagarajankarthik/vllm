@@ -41,13 +41,21 @@ from vllm.model_executor.layers.mamba.mamba_utils import (  # noqa: E402
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (  # noqa: E402
     causal_conv1d_fn,
+    causal_conv1d_update,
 )
 from vllm.model_executor.layers.mamba.ops.gdn_prefill_conv import (  # noqa: E402
     gdn_prefill_conv,
     gdn_prefill_conv_supported,
 )
+from vllm.model_executor.layers.mamba.verify_extension import (  # noqa: E402
+    GDNSpecRows,
+    LinearAttnVerifyExtension,
+)
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import (  # noqa: E402
     fused_post_conv_prep,
+)
+from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (  # noqa: E402
+    fused_sigmoid_gating_delta_rule_update,
 )
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (  # noqa: E402
     rmsnorm_fn,
@@ -122,6 +130,7 @@ def _build_layer(
 ):
     layer = types.SimpleNamespace(
         beta_scale=1.0,
+        verify_extension=None,
         prefix=PREFIX,
         enable_packed_recurrent_decode=False,
         use_replayssm=False,
@@ -148,6 +157,7 @@ def _build_layer(
     for name in (
         "rearrange_mixed_qkv",
         "_forward_core",
+        "_forward_spec_rows",
         "_forward_core_decode_spec_post_conv_fused_norm",
         "_forward_core_decode_spec_fused_norm",
         "_can_use_fused_gdn_mtp_decode",
@@ -183,6 +193,7 @@ def test_fused_mtp_head_ratio_guard(num_v_heads: int, expected: bool) -> None:
 
     layer = types.SimpleNamespace(
         beta_scale=1.0,
+        verify_extension=None,
         num_k_heads=2,
         num_v_heads=num_v_heads,
         kv_cache=(None, torch.empty(1, dtype=torch.float32, device="cuda")),
@@ -261,49 +272,13 @@ def test_fused_forward_uses_packed_entrypoint() -> None:
     torch.testing.assert_close(output, torch.ones_like(output))
 
 
-@pytest.mark.parametrize(
-    "seq_lens,query_lens,device_query_lens,draft_tokens,expected_fused_calls",
-    [
-        pytest.param([128], [SPEC_TOKENS], None, [NUM_SPEC], 1, id="pure-mtp"),
-        pytest.param(
-            [128, 128, 128],
-            [3, 3, 3],
-            [1, 4, 4],
-            [2, 2, 2],
-            1,
-            id="adaptive-ragged-mtp",
-        ),
-        pytest.param(
-            [128] * 8,
-            [1] * 8,
-            [4, 4, 0, 0, 0, 0, 0, 0],
-            [NUM_SPEC] * 8,
-            1,
-            id="adaptive-padded-ragged-mtp",
-        ),
-        pytest.param(
-            [128, 96],
-            [SPEC_TOKENS, 64],
-            None,
-            [NUM_SPEC, -1],
-            0,
-            id="mixed-mtp-falls-back",
-        ),
-        pytest.param([96], [64], None, [-1], 0, id="pure-prefill"),
-        pytest.param([128], [1], None, [-1], 0, id="pure-decode"),
-    ],
-)
-@pytest.mark.parametrize("output_gate_activation", ["silu", "sigmoid"])
-@torch.inference_mode()
-def test_fused_model_path_matches_reference(
+def _spec_case(
     seq_lens: list[int],
     query_lens: list[int],
     device_query_lens: list[int] | None,
     draft_tokens: list[int],
-    expected_fused_calls: int,
-    output_gate_activation: str,
-) -> None:
-    """Fused MTP and its mixed/prefill/decode fallbacks match the reference."""
+) -> types.SimpleNamespace:
+    """GDN metadata, seeded states and projected inputs for one batch."""
     torch.manual_seed(1)
     device = torch.device("cuda")
     vllm_config = _make_vllm_config()
@@ -381,6 +356,73 @@ def test_fused_model_path_matches_reference(
     )
     mixed_qkvz = torch.cat((mixed_qkv, output_gate.flatten(1)), dim=-1)
     ba = torch.cat((b, a), dim=-1)
+    return types.SimpleNamespace(
+        vllm_config=vllm_config,
+        metadata=metadata,
+        conv_state_seed=conv_state_seed,
+        ssm_state_seed=ssm_state_seed,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        conv_weight=conv_weight,
+        norm_weight=norm_weight,
+        mixed_qkv=mixed_qkv,
+        b=b,
+        a=a,
+        output_gate=output_gate,
+        mixed_qkvz=mixed_qkvz,
+        ba=ba,
+    )
+
+
+@pytest.mark.parametrize(
+    "seq_lens,query_lens,device_query_lens,draft_tokens,expected_fused_calls",
+    [
+        pytest.param([128], [SPEC_TOKENS], None, [NUM_SPEC], 1, id="pure-mtp"),
+        pytest.param(
+            [128, 128, 128],
+            [3, 3, 3],
+            [1, 4, 4],
+            [2, 2, 2],
+            1,
+            id="adaptive-ragged-mtp",
+        ),
+        pytest.param(
+            [128] * 8,
+            [1] * 8,
+            [4, 4, 0, 0, 0, 0, 0, 0],
+            [NUM_SPEC] * 8,
+            1,
+            id="adaptive-padded-ragged-mtp",
+        ),
+        pytest.param(
+            [128, 96],
+            [SPEC_TOKENS, 64],
+            None,
+            [NUM_SPEC, -1],
+            0,
+            id="mixed-mtp-falls-back",
+        ),
+        pytest.param([96], [64], None, [-1], 0, id="pure-prefill"),
+        pytest.param([128], [1], None, [-1], 0, id="pure-decode"),
+    ],
+)
+@pytest.mark.parametrize("output_gate_activation", ["silu", "sigmoid"])
+@torch.inference_mode()
+def test_fused_model_path_matches_reference(
+    seq_lens: list[int],
+    query_lens: list[int],
+    device_query_lens: list[int] | None,
+    draft_tokens: list[int],
+    expected_fused_calls: int,
+    output_gate_activation: str,
+) -> None:
+    """Fused MTP and its mixed/prefill/decode fallbacks match the reference."""
+    case = _spec_case(seq_lens, query_lens, device_query_lens, draft_tokens)
+    vllm_config, metadata = case.vllm_config, case.metadata
+    conv_state_seed, ssm_state_seed = case.conv_state_seed, case.ssm_state_seed
+    a_log, dt_bias, conv_weight = case.a_log, case.dt_bias, case.conv_weight
+    norm_weight, mixed_qkv, b, a = case.norm_weight, case.mixed_qkv, case.b, case.a
+    output_gate, mixed_qkvz, ba = case.output_gate, case.mixed_qkvz, case.ba
     context = types.SimpleNamespace(attn_metadata={PREFIX: metadata})
 
     reference_layer = _build_layer(
@@ -443,6 +485,101 @@ def test_fused_model_path_matches_reference(
         atol=3e-2,
         rtol=3e-2,
     )
+
+
+class _ChainExtension(LinearAttnVerifyExtension):
+    """Runs the in-tree chain kernels on the rows it is handed."""
+
+    def __init__(self, layer: types.SimpleNamespace) -> None:
+        self.layer = layer
+        self.num_calls = 0
+
+    def forward_spec_rows(self, rows: GDNSpecRows) -> None:
+        self.num_calls += 1
+        num_reqs = rows.query_start_loc.numel() - 1
+        conv_out = causal_conv1d_update(
+            rows.mixed_qkv,
+            rows.conv_state,
+            rows.conv_weight,
+            rows.conv_bias,
+            rows.activation,
+            conv_state_indices=rows.state_indices[:num_reqs, 0],
+            num_accepted_tokens=rows.num_accepted_tokens,
+            query_start_loc=rows.query_start_loc,
+            max_query_len=rows.state_indices.size(-1),
+            validate_data=False,
+        )
+        q, k, v = self.layer.rearrange_mixed_qkv(conv_out)
+        out, _ = fused_sigmoid_gating_delta_rule_update(
+            A_log=rows.A_log,
+            a=rows.a,
+            b=rows.b,
+            dt_bias=rows.dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            initial_state=rows.ssm_state,
+            inplace_final_state=True,
+            cu_seqlens=rows.query_start_loc,
+            ssm_state_indices=rows.state_indices,
+            num_accepted_tokens=rows.num_accepted_tokens,
+            use_qk_l2norm_in_kernel=True,
+            beta_scale=rows.beta_scale,
+        )
+        rows.out.copy_(out.squeeze(0))
+
+
+@pytest.mark.parametrize(
+    "seq_lens,query_lens,draft_tokens",
+    [
+        pytest.param([128], [SPEC_TOKENS], [NUM_SPEC], id="pure-mtp"),
+        pytest.param([128, 96], [SPEC_TOKENS, 64], [NUM_SPEC, -1], id="mixed"),
+    ],
+)
+@torch.inference_mode()
+def test_verify_extension_replaces_spec_kernels(
+    seq_lens: list[int], query_lens: list[int], draft_tokens: list[int]
+) -> None:
+    """A verify extension gets the spec rows in place of the fused MTP kernel
+    and the in-tree chain kernels; running those itself reproduces them."""
+    case = _spec_case(seq_lens, query_lens, None, draft_tokens)
+    context = types.SimpleNamespace(attn_metadata={PREFIX: case.metadata})
+    layers = [
+        _build_layer(
+            case.vllm_config,
+            case.conv_state_seed.clone(),
+            case.ssm_state_seed.clone(),
+            case.a_log,
+            case.dt_bias,
+            case.conv_weight,
+            case.norm_weight,
+            "silu",
+        )
+        for _ in range(2)
+    ]
+    reference_layer, layer = layers
+    extension = _ChainExtension(layer)
+    layer.verify_extension = extension
+    reference_out = torch.zeros_like(case.output_gate)
+    out = torch.full_like(case.output_gate, torch.nan)
+    with patch.object(
+        qwen_gdn_linear_attn, "get_forward_context", return_value=context
+    ):
+        reference_layer._forward_core(
+            mixed_qkv=case.mixed_qkv.clone(),
+            b=case.b,
+            a=case.a,
+            core_attn_out=reference_out,
+        )
+        assert not layer._can_use_fused_gdn_mtp_decode(case.metadata)
+        layer._forward_core(
+            mixed_qkv=case.mixed_qkv.clone(), b=case.b, a=case.a, core_attn_out=out
+        )
+
+    assert extension.num_calls == 1
+    torch.testing.assert_close(out, reference_out, atol=0, rtol=0)
+    for state, reference_state in zip(layer.kv_cache, reference_layer.kv_cache):
+        torch.testing.assert_close(state, reference_state, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(

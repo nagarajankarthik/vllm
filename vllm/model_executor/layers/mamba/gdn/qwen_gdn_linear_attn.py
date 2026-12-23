@@ -77,6 +77,10 @@ from vllm.model_executor.layers.mamba.ops.scatter_states import (
     scatter_states,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import plan_replayssm_decode
+from vllm.model_executor.layers.mamba.verify_extension import (
+    GDNSpecRows,
+    LinearAttnVerifyExtension,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -920,6 +924,9 @@ class QwenGDNAttentionBackend(GDNAttentionBackend):
 
 @PluggableLayer.register("qwen_gated_delta_net_attention")
 class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+    # Set by a speculator that verifies non-chain drafts (see verify_extension).
+    verify_extension: LinearAttnVerifyExtension | None = None
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         return QwenGDNAttentionBackend
 
@@ -2376,6 +2383,46 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out[:num_actual_tokens],
             )
 
+    def _forward_spec_rows(
+        self,
+        attn_metadata: GDNAttentionMetadata,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_weights: torch.Tensor,
+        ssm_state: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        assert self.verify_extension is not None
+        assert attn_metadata.spec_state_indices_tensor is not None
+        assert attn_metadata.spec_query_start_loc is not None
+        assert attn_metadata.num_accepted_tokens is not None
+        self.verify_extension.forward_spec_rows(
+            GDNSpecRows(
+                layer_name=self.prefix,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                conv_state=conv_state,
+                conv_weight=conv_weights,
+                conv_bias=self.conv1d.bias,
+                activation=self.activation,
+                ssm_state=ssm_state,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                num_k_heads=self.num_k_heads // self.tp_size,
+                num_v_heads=self.num_v_heads // self.tp_size,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                state_indices=attn_metadata.spec_state_indices_tensor,
+                num_accepted_tokens=attn_metadata.num_accepted_tokens,
+                query_start_loc=attn_metadata.spec_query_start_loc,
+                out=out,
+                beta_scale=self.beta_scale,
+            )
+        )
+
     def _forward_core(
         self,
         mixed_qkv: torch.Tensor,
@@ -2465,7 +2512,29 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             mixed_qkv_non_spec = mixed_qkv
 
         # 1.1: Process the multi-query part
-        if spec_sequence_masks is not None:
+        spec_in_place = False
+        if spec_sequence_masks is not None and self.verify_extension is not None:
+            assert mixed_qkv_spec is not None
+            spec_in_place = mixed_qkv_non_spec is None
+            spec_out = (
+                core_attn_out[: mixed_qkv_spec.size(0)]
+                if spec_in_place
+                else core_attn_out.new_empty(
+                    mixed_qkv_spec.size(0), *core_attn_out.shape[1:]
+                )
+            )
+            self._forward_spec_rows(
+                attn_metadata,
+                mixed_qkv_spec,
+                a_spec,
+                b_spec,
+                conv_state,
+                conv_weights,
+                ssm_state,
+                spec_out,
+            )
+            mixed_qkv_spec = None
+        elif spec_sequence_masks is not None:
             # spec_state_indices_tensor is always set when spec_sequence_masks is set
             assert spec_state_indices_tensor is not None
             mixed_qkv_spec = causal_conv1d_update(
@@ -2731,8 +2800,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
-        spec_in_place = False
-        if spec_sequence_masks is not None and self.use_replayssm:
+        if spec_sequence_masks is not None and self.verify_extension is not None:
+            core_attn_out_spec, last_recurrent_state = spec_out.unsqueeze(0), None
+        elif spec_sequence_masks is not None and self.use_replayssm:
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             assert mixed_qkv_spec is not None
@@ -3574,6 +3644,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_spec_decodes > 0
             and self.kv_cache[1].dtype in FUSED_GDN_STATE_DTYPES
             and self.gdn_decode_kernel == "cuda"
+            and self.verify_extension is None
             and self.num_v_heads % self.num_k_heads == 0
             and self.num_v_heads // self.num_k_heads in (1, 2, 3, 4, 8)
             and state_indices is not None
