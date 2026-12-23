@@ -349,14 +349,20 @@ def test_qwen3_5_mtp_prefix_cache_reuses_last_safe_block(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "expert_parallel",
+    "expert_parallel, prefill_skip",
     [
-        pytest.param(False, id="noep", marks=multi_gpu_marks(num_gpus=2)),
-        pytest.param(True, id="ep", marks=multi_gpu_marks(num_gpus=2)),
+        pytest.param(False, False, id="noep", marks=multi_gpu_marks(num_gpus=2)),
+        pytest.param(True, False, id="ep", marks=multi_gpu_marks(num_gpus=2)),
+        pytest.param(
+            False, True, id="noep-prefill-skip", marks=multi_gpu_marks(num_gpus=2)
+        ),
     ],
 )
-async def test_moe_mtp_dp_survives_idle_transitions(expert_parallel: bool):
-    """An idle DP replica must preserve the target's MTP query-length agreement."""
+async def test_moe_mtp_dp_survives_idle_transitions(
+    expert_parallel: bool, prefill_skip: bool
+):
+    """An idle DP replica must preserve the target's MTP query-length agreement
+    and draft as many steps as busy replicas, also when they schedule none."""
     model = "Qwen/Qwen3.6-35B-A3B-FP8"
     args = [
         "--served-model-name",
@@ -402,11 +408,23 @@ async def test_moe_mtp_dp_survives_idle_transitions(expert_parallel: bool):
             {
                 "method": "mtp",
                 "num_speculative_tokens": 3,
-                "enable_adaptive_verification": True,
+                "enable_adaptive_verification": not prefill_skip,
+                "prefill_skip_draft_verification": prefill_skip,
                 "use_local_argmax_reduction": False,
             }
         ),
     ]
+    if prefill_skip:
+        args += [
+            "--kv-transfer-config",
+            json.dumps(
+                {
+                    "kv_connector": "SimpleCPUOffloadConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {"num_cpu_blocks": 64},
+                }
+            ),
+        ]
     if expert_parallel:
         args += [
             "--enable-expert-parallel",
